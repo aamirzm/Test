@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' https://unpkg.com; style-src 'unsafe-inline' https://unpkg.com; img-src data: https://unpkg.com https://tile.openstreetmap.org; base-uri 'none'; form-action 'none'">
+<title>Journal</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+:root{color-scheme:light dark;--bg:#f3f4f5;--card:#fff;--tx:#1c2024;--mut:#5b636b;--line:#d5d9dd;--ac:#0f6e56;--soft:#e1f5ee;--bad:#a32d2d}
+@media(prefers-color-scheme:dark){:root{--bg:#15181a;--card:#1f2326;--tx:#eceff1;--mut:#a4adb5;--line:#3a4147;--ac:#5dcaa5;--soft:#12382e;--bad:#f09595}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:16px/1.5 system-ui,sans-serif}
+#app{max-width:560px;margin:auto;padding:12px 12px 40px}
+nav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:10px}
+h1{font-size:22px;margin:0 0 8px}h2{font-size:17px;margin:0 0 8px}
+button,input,select,textarea{font:inherit;color:inherit;min-height:44px;border:1px solid var(--line);border-radius:8px;background:var(--card);padding:8px 12px}
+input:not([type=checkbox]),select,textarea{width:100%}
+input[type=checkbox]{min-height:0;width:20px;height:20px}
+button{cursor:pointer}button.main{background:var(--ac);color:var(--card);width:100%;margin-top:10px}
+button[aria-pressed=true]{background:var(--soft);border-color:var(--ac)}
+label,.lab{display:block;color:var(--mut);font-size:14px;margin:12px 0 4px}
+.ck{display:flex;gap:10px;align-items:center;color:var(--tx);font-size:16px}
+.row{display:flex;gap:8px;align-items:center;margin:6px 0}.g{flex:1;min-width:0;overflow-wrap:anywhere}
+.wrap{display:flex;flex-wrap:wrap;gap:6px}.mut{color:var(--mut);font-size:14px}
+.tag{background:var(--soft);border-radius:6px;padding:2px 8px;font-size:13px}
+.bad,#err{color:var(--bad)}#err{min-height:24px}
+.av{width:44px;height:44px;border-radius:50%;object-fit:cover}
+#map{height:320px;border-radius:12px;z-index:0}
+@media print{body *{visibility:hidden}.print,.print *{visibility:visible}}
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+'use strict';
+const VAULT = 'journal-vault-v1';
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const iso = x => x.getFullYear() + '-' + String(x.getMonth()+1).padStart(2,'0') + '-' + String(x.getDate()).padStart(2,'0');
+const shift = (d, n) => { const x = new Date(d + 'T12:00'); x.setDate(x.getDate() + n); return iso(x); };
+const today = () => iso(new Date());
+const ago = n => shift(today(), -n);
+const fmt = d => new Date(d + 'T12:00').toLocaleDateString(undefined, {year:'numeric', month:'short', day:'numeric'});
+
+/* ---------- Encryption ---------- */
+let key = null, salt = null, S = null, chain = Promise.resolve();
+const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 8192) s += String.fromCharCode(...u.subarray(i, i + 8192)); return btoa(s); };
+const un64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function derive(pass, slt) {
+  const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({name:'PBKDF2', salt:slt, iterations:600000, hash:'SHA-256'}, base,
+    {name:'AES-GCM', length:256}, false, ['encrypt','decrypt']);
+}
+function save() {
+  if (!key) return chain;
+  const k = key, s = salt, text = JSON.stringify(S);
+  chain = chain.then(async () => {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({name:'AES-GCM', iv}, k, new TextEncoder().encode(text));
+    localStorage.setItem(VAULT, JSON.stringify({v:1, salt:b64(s), iv:b64(iv), data:b64(new Uint8Array(ct))}));
+  }).catch(() => alert('Could not save. Browser storage may be full or blocked.'));
+  return chain;
+}
+
+/* ---------- Data ---------- */
+const TITLES = {cats:'Partner categories', types:'Encounter types', acts:'Activities', prot:'Protection'};
+function fresh() {
+  let n = 1;
+  const mk = a => a.map(name => ({id:n++, name}));
+  const lists = {
+    cats: mk(['Dating','Casual','Friend','One-time']),
+    types: mk(['Male–male','Male–female','Female–female']),
+    acts: mk(['Kissing','Touching','Oral','Vaginal','Anal','Toys']),
+    prot: mk(['Condom','PrEP','Birth control','None'])
+  };
+  return {next:n, lists, people:[], logs:[], tests:[], meds:[], cycle:'', ranks:false, keep:0};
+}
+let view = 'Log', form = null, filter = 0, rankBy = 'rating', summary = false, notice = '', map = null, hiddenAt = 0;
+const nid = () => S.next++;
+const person = id => S.people.find(p => p.id === id);
+const nameOf = (k, id) => S.lists[k].find(x => x.id === id)?.name;
+const counted = () => S.logs.filter(l => !l.unwanted);
+const avg = (a, f) => { a = a.filter(x => x[f]); return a.length ? (a.reduce((s, x) => s + x[f], 0) / a.length).toFixed(1) : '–'; };
+const isProtected = l => l.prot.some(i => { const n = nameOf('prot', i); return n && n.toLowerCase() !== 'none'; });
+
+/* ---------- Small templates ---------- */
+const card = (t, b) => `<section class="card"><h2>${t}</h2>${b}</section>`;
+const btn = (a, t, x = '') => `<button data-a="${a}" ${x}>${t}</button>`;
+const chips = (k, f) => `<div class="wrap">${S.lists[k].map(x => btn('toggle', esc(x.name),
+  `data-f="${f}" data-i="${x.id}" aria-pressed="${[].concat(form[f]).includes(x.id)}"`)).join('')}</div>`;
+const rate = (f, t) => `<label for="${f}">${t}</label><select id="${f}" data-f="${f}"><option value="0">Not rated</option>${
+  [5,4,3,2,1].map(n => `<option value="${n}" ${form[f] === n ? 'selected' : ''}>${n} out of 5</option>`).join('')}</select>`;
+
+/* ---------- Screens ---------- */
+const V = {
+  Log() {
+    const rows = S.logs.filter(l => !filter || person(l.pid).cats.includes(filter)).sort((a, b) => b.date.localeCompare(a.date));
+    return (notice ? card('Support', esc(notice)) : '') + btn('newLog', 'Log encounter', 'class="main" style="margin:0 0 10px"') +
+      `<select id="filter" aria-label="Filter by category" style="margin-bottom:10px"><option value="0">All categories</option>${
+        S.lists.cats.map(c => `<option value="${c.id}" ${filter === c.id ? 'selected' : ''}>${esc(c.name)}</option>`).join('')}</select>` +
+      (rows.map(l => card(esc(person(l.pid).name), `<div class="mut">${fmt(l.date)}${nameOf('types', l.type) ? ' · ' + esc(nameOf('types', l.type)) : ''}${
+        l.rating && !l.unwanted ? ' · ' + l.rating + '/5' : ''}</div><div class="wrap">${
+        [...l.acts.map(i => nameOf('acts', i)), ...l.prot.map(i => nameOf('prot', i))].filter(Boolean).map(n => `<span class="tag">${esc(n)}</span>`).join('')}</div>
+        <p>${esc(l.notes)}</p>${btn('editLog', 'Edit', `data-i="${l.id}"`)} ${btn('delLog', 'Delete', `data-i="${l.id}" class="bad"`)}`)).join('')
+        || '<p class="mut">No entries yet.</p>');
+  },
+  Partners() {
+    return btn('newPerson', 'Add partner', 'class="main" style="margin:0 0 10px"') + (S.people.map(p => {
+      const l = S.logs.filter(x => x.pid === p.id);
+      return `<section class="card"><div class="row">${p.photo ? `<img class="av" src="${esc(p.photo)}" alt="">` : ''}<div class="g"><strong>${esc(p.name)}</strong>
+        <div class="mut">${l.length} logged</div></div></div><div class="wrap">${p.cats.map(c => nameOf('cats', c)).filter(Boolean).map(n => `<span class="tag">${esc(n)}</span>`).join('')}</div>
+        <p>${esc(p.prefs)}</p>${btn('editPerson', 'Edit', `data-i="${p.id}"`)} ${btn('delPerson', 'Delete', `data-i="${p.id}" class="bad"`)}</section>`;
+    }).join('') || '<p class="mut">No partners yet.</p>');
+  },
+  Map: () => card('Map', '<div id="map"></div><p class="mut">Locations are rounded to about 1 km. Opening this screen lets OpenStreetMap see which area you view.</p>'),
+  Health() {
+    const last = S.tests.map(t => t.date).sort().pop(), due = last && shift(last, 90);
+    return card('STI tests', (S.tests.map(t => `<div class="row"><span class="g">${esc(t.name)}<br><span class="mut">${fmt(t.date)} · ${esc(t.result)}</span></span>${
+        btn('delTest', 'Delete', `data-i="${t.id}" class="bad"`)}</div>`).join('') || '<p class="mut">No tests logged.</p>') +
+        (due ? `<p class="${due <= today() ? 'bad' : 'mut'}">Next test reminder: ${fmt(due)}. Ask a clinician what schedule suits you.</p>` : '') +
+        `<label for="tName">Test</label><input id="tName" maxlength="60"><label for="tDate">Date</label><input id="tDate" type="date" value="${today()}">
+        <label for="tRes">Result</label><select id="tRes"><option>Pending</option><option>Negative</option><option>Positive</option></select>${btn('addTest', 'Add test', 'class="main"')}`) +
+      card('Partner notification', `<label for="look">Look back</label><select id="look"><option value="30">30 days</option><option value="60">60 days</option><option value="90">90 days</option></select>
+        ${btn('notify', 'Find partners and draft message', 'class="main"')}<div id="notifyOut"></div><p class="mut">A clinic can confirm the right period.</p>`) +
+      card('Daily medication', S.meds.map(m => `<div class="row"><label class="ck g"><input type="checkbox" data-med="${m.id}" ${m.taken === today() ? 'checked' : ''}> ${esc(m.name)}</label>${
+        btn('delMed', 'Remove', `data-i="${m.id}" class="bad"`)}</div>`).join('') + `<label for="mName">Medication</label><input id="mName" maxlength="60">${btn('addMed', 'Add medication', 'class="main"')}`) +
+      card('Cycle', `<label for="cycle">Last period started</label><input id="cycle" type="date" value="${esc(S.cycle)}">${
+        S.cycle && S.cycle <= today() ? `<p>Day ${Math.round((new Date(today() + 'T12:00') - new Date(S.cycle + 'T12:00')) / 864e5) + 1}</p>` : ''}<p class="mut">Not a form of contraception.</p>`) +
+      card('Doctor summary', btn('summary', summary ? 'Hide' : 'Create') + (summary ? `<div class="print"><p>Encounters: ${S.logs.length}<br>Partners: ${new Set(S.logs.map(l => l.pid)).size}<br>
+        Protection logged: ${S.logs.filter(isProtected).length} of ${S.logs.length}<br>Tests: ${S.tests.map(t => esc(t.name) + ', ' + esc(t.result) + ', ' + fmt(t.date)).join('; ') || 'none'}<br>
+        Medications: ${S.meds.map(m => esc(m.name)).join(', ') || 'none'}</p></div>${btn('print', 'Print or save as PDF')}` : ''));
+  },
+  Stats() {
+    const l = counted(), months = {};
+    l.forEach(x => { const m = x.date.slice(0, 7); months[m] = (months[m] || 0) + 1; });
+    const best = Object.entries(months).sort((a, b) => b[1] - a[1])[0];
+    const ranked = S.people.map(p => { const a = l.filter(x => x.pid === p.id); return {name:p.name, count:a.length, rating:avg(a, 'rating'), mood:avg(a, 'mood')}; })
+      .filter(p => p.count && p[rankBy] !== '–').sort((a, b) => b[rankBy] - a[rankBy]);
+    return card('Insights', `<p>Encounters: ${l.length}<br>Average experience: ${avg(l, 'rating')}<br>Average mood and comfort: ${avg(l, 'mood')}<br>
+      Protection logged: ${l.length ? Math.round(l.filter(isProtected).length / l.length * 100) + '%' : '–'}<br>Busiest month: ${best ? best[0] + ' (' + best[1] + ')' : '–'}</p>`) +
+      card('Private leaderboard', `<label class="ck"><input type="checkbox" id="ranks" ${S.ranks ? 'checked' : ''}> Show rankings</label>` + (S.ranks ?
+        `<label for="rankBy">Rank by</label><select id="rankBy">${[['rating','Overall experience'],['mood','Mood and comfort'],['count','Encounters']].map(([k, t]) =>
+          `<option value="${k}" ${rankBy === k ? 'selected' : ''}>${t}</option>`).join('')}</select><ol>${ranked.map(p => `<li>${esc(p.name)}: ${p[rankBy]}</li>`).join('')}</ol>` : ''));
+  },
+  Settings() {
+    return Object.keys(TITLES).map(k => card(TITLES[k], S.lists[k].map(x => `<div class="row"><span class="g">${esc(x.name)}</span>${
+        btn('rename', 'Rename', `data-k="${k}" data-i="${x.id}"`)}${btn('delOpt', 'Delete', `data-k="${k}" data-i="${x.id}" class="bad"`)}</div>`).join('') + btn('addOpt', 'Add new', `data-k="${k}"`))).join('') +
+      card('Auto-delete', `<label for="keep">Delete older entries when I unlock</label><select id="keep">${[[0,'Never'],[30,'After 30 days'],[90,'After 90 days'],[365,'After 1 year']].map(([n, t]) =>
+        `<option value="${n}" ${S.keep === n ? 'selected' : ''}>${t}</option>`).join('')}</select>`) +
+      card('Backup and erase', `${btn('backup', 'Download encrypted backup')} ${btn('erase', 'Erase everything', 'class="bad"')}`) +
+      card('Support', '<p>Developer: add clinics and sexual assault support services for each launch region here.</p>');
+  }
+};
+function formView() {
+  const end = `<div id="err" role="alert"></div>${btn('saveForm', 'Save', 'class="main"')}${btn('cancel', 'Cancel', 'style="width:100%;margin-top:8px"')}`;
+  if (form.kind === 'person') return card('Partner', `<label for="name">Name or nickname</label><input id="name" data-f="name" maxlength="60" value="${esc(form.name)}">
+    <span class="lab">Categories</span>${chips('cats', 'cats')}<label for="prefs">Boundaries, preferences, allergies</label><textarea id="prefs" data-f="prefs" rows="3">${esc(form.prefs)}</textarea>
+    <span class="lab">Profile photo, non-explicit only</span>${form.photo ? `<img class="av" src="${esc(form.photo)}" alt="Profile photo"> ${btn('noPhoto', 'Remove')}` : '<input id="photo" type="file" accept="image/*" aria-label="Choose photo">'}${end}`);
+  return card('Encounter', `<label for="name">Partner name or nickname</label><input id="name" data-f="name" list="names" maxlength="60" value="${esc(form.name)}">
+    <datalist id="names">${S.people.map(p => `<option value="${esc(p.name)}">`).join('')}</datalist>
+    <label for="date">Date</label><input id="date" data-f="date" type="date" value="${esc(form.date)}">
+    <span class="lab">Type</span>${chips('types', 'type')}<span class="lab">Activities</span>${chips('acts', 'acts')}<span class="lab">Protection</span>${chips('prot', 'prot')}
+    ${rate('rating', 'Overall experience')}${rate('mood', 'Mood and comfort afterwards')}
+    <label for="notes">Notes</label><textarea id="notes" data-f="notes" rows="3">${esc(form.notes)}</textarea>
+    <label class="ck"><input type="checkbox" id="unwanted" ${form.unwanted ? 'checked' : ''}> This was unwanted, or I'm unsure</label>
+    ${form.pick ? '<p class="mut">Tap the map to set an approximate area.</p><div id="map"></div>' : btn('pick', form.loc ? 'Change area' : 'Add area')}
+    ${form.loc ? btn('noLoc', 'Remove area') : ''}${end}`);
+}
+function lockView(msg = '') {
+  const has = localStorage.getItem(VAULT);
+  $('app').innerHTML = card(has ? 'Unlock journal' : 'Create your journal', `<label for="pass">Passphrase</label><input id="pass" type="password" autocomplete="${has ? 'current' : 'new'}-password">
+    ${has ? '' : '<label for="pass2">Repeat passphrase</label><input id="pass2" type="password" autocomplete="new-password"><label class="ck"><input id="adult" type="checkbox"> I am 18 or older, and will only log adults</label><p class="mut">Use at least 12 characters. A forgotten passphrase cannot be recovered.</p>'}
+    <div id="err" role="alert">${esc(msg)}</div>${btn('unlock', has ? 'Unlock' : 'Create', 'class="main"')}<label for="restore">Restore an encrypted backup</label><input id="restore" type="file" accept=".json,application/json">
+    ${has ? btn('erase', 'Erase everything', 'class="bad" style="margin-top:12px"') : ''}`);
+}
+function draw() {
+  if (map) { map.remove(); map = null; }
+  if (!S) return lockView();
+  $('app').innerHTML = `<nav>${Object.keys(V).map(v => btn('go', v, `data-v="${v}" aria-pressed="${v === view}"`)).join('')}${btn('lock', 'Lock')}</nav>` + (form ? formView() : V[view]());
+  if ($('map')) startMap();
+}
+function startMap() {
+  if (!window.L) { $('map').textContent = 'The map could not load.'; return; }
+  map = L.map('map').setView([20, 0], 2);
+  L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {maxZoom:14, attribution:'&copy; OpenStreetMap contributors'}).addTo(map);
+  if (form) {
+    let mark = null;
+    const put = loc => { if (mark) mark.remove(); mark = L.circleMarker(loc, {radius:12}).addTo(map); };
+    if (form.loc) { put(form.loc); map.setView(form.loc, 12); }
+    map.on('click', e => { const p = e.latlng.wrap(); form.loc = [+p.lat.toFixed(2), +p.lng.toFixed(2)]; put(form.loc); });
+    return;
+  }
+  const groups = {};
+  S.logs.filter(l => l.loc).forEach(l => (groups[l.loc.join()] ||= []).push(l));
+  const points = Object.values(groups).map(g => {
+    const box = document.createElement('div');
+    g.forEach(l => { const d = document.createElement('div'); d.textContent = person(l.pid).name + ', ' + fmt(l.date); box.append(d); });
+    L.circleMarker(g[0].loc, {radius:10 + Math.min(g.length, 10)}).bindPopup(box).addTo(map);
+    return g[0].loc;
+  });
+  if (points.length) map.fitBounds(points, {maxZoom:12, padding:[30, 30]});
+}
+
+/* ---------- Actions ---------- */
+const fail = t => { if ($('err')) $('err').textContent = t; };
+const commit = () => { save(); draw(); };
+function lock() { key = salt = S = form = null; notice = ''; summary = false; filter = 0; view = 'Log'; draw(); }
+const A = {
+  async unlock(i, b) {
+    const pass = $('pass').value, raw = localStorage.getItem(VAULT);
+    if (!crypto.subtle) return fail('Open this page over HTTPS.');
+    if (!raw) {
+      if (pass.length < 12) return fail('Use at least 12 characters.');
+      if (pass !== $('pass2').value) return fail('The passphrases do not match.');
+      if (!$('adult').checked) return fail('This journal is for adults only.');
+    }
+    b.disabled = true;
+    try {
+      const box = raw && JSON.parse(raw), slt = raw ? un64(box.salt) : crypto.getRandomValues(new Uint8Array(16));
+      const k = await derive(pass, slt);
+      const data = raw ? JSON.parse(new TextDecoder().decode(await crypto.subtle.decrypt({name:'AES-GCM', iv:un64(box.iv)}, k, un64(box.data)))) : fresh();
+      key = k; salt = slt; S = data;
+      if (S.keep) S.logs = S.logs.filter(l => l.date >= ago(S.keep));
+      commit();
+    } catch { b.disabled = false; fail('Could not unlock. Check your passphrase.'); }
+  },
+  lock,
+  go(i, b) { view = b.dataset.v; form = null; notice = ''; summary = false; draw(); },
+  newLog() { form = {kind:'log', id:0, name:'', date:today(), type:0, acts:[], prot:[], rating:0, mood:0, notes:'', unwanted:false, loc:null}; draw(); },
+  editLog(i) { const l = S.logs.find(x => x.id === i); form = {...structuredClone(l), kind:'log', name:person(l.pid).name}; draw(); },
+  delLog(i) { if (confirm('Delete this entry?')) { S.logs = S.logs.filter(l => l.id !== i); commit(); } },
+  newPerson() { form = {kind:'person', id:0, name:'', cats:[], prefs:'', photo:''}; draw(); },
+  editPerson(i) { form = {...structuredClone(person(i)), kind:'person'}; draw(); },
+  delPerson(i) { if (confirm('Delete this partner and all their entries?')) { S.people = S.people.filter(p => p.id !== i); S.logs = S.logs.filter(l => l.pid !== i); commit(); } },
+  toggle(i, b) { const f = b.dataset.f; if (f === 'type') form.type = form.type === i ? 0 : i; else form[f] = form[f].includes(i) ? form[f].filter(x => x !== i) : [...form[f], i]; draw(); },
+  pick() { form.pick = true; draw(); },
+  noLoc() { form.loc = null; form.pick = false; draw(); },
+  noPhoto() { form.photo = ''; draw(); },
+  cancel() { form = null; draw(); },
+  saveForm() {
+    const f = form, name = f.name.trim(), same = S.people.find(p => p.name.toLowerCase() === name.toLowerCase());
+    if (!name) return fail('Enter a name or nickname.');
+    if (f.kind === 'person') {
+      if (same && same.id !== f.id) return fail('That name is already used.');
+      const p = {id:f.id || nid(), name, cats:f.cats, prefs:f.prefs.trim(), photo:f.photo};
+      S.people = f.id ? S.people.map(x => x.id === f.id ? p : x) : [...S.people, p];
+    } else {
+      if (!f.date || f.date > today()) return fail('Choose today or an earlier date.');
+      const p = same || {id:nid(), name, cats:[], prefs:'', photo:''};
+      if (!same) S.people.push(p);
+      const l = {id:f.id || nid(), pid:p.id, date:f.date, type:f.type, acts:f.acts, prot:f.prot, rating:f.unwanted ? 0 : f.rating, mood:f.mood, notes:f.notes.trim(), unwanted:f.unwanted, loc:f.loc};
+      S.logs = f.id ? S.logs.map(x => x.id === f.id ? l : x) : [...S.logs, l];
+      notice = f.unwanted ? "I'm sorry if this was hard. This entry is kept out of ratings, rankings and insights. Support is listed in Settings if you want it." : '';
+    }
+    form = null; commit();
+  },
+  addTest() { const name = $('tName').value.trim(), date = $('tDate').value; if (!name || !date) return alert('Enter a test and date.'); S.tests.push({id:nid(), name, date, result:$('tRes').value}); commit(); },
+  delTest(i) { if (confirm('Delete this test?')) { S.tests = S.tests.filter(t => t.id !== i); commit(); } },
+  addMed() { const name = $('mName').value.trim(); if (!name) return alert('Enter a medication.'); S.meds.push({id:nid(), name, taken:''}); commit(); },
+  delMed(i) { if (confirm('Remove this medication?')) { S.meds = S.meds.filter(m => m.id !== i); commit(); } },
+  notify() {
+    const from = ago(+$('look').value), names = [...new Set(S.logs.filter(l => l.date >= from).map(l => person(l.pid).name))];
+    $('notifyOut').innerHTML = names.length ? `<p>${names.map(esc).join(', ')}</p><textarea rows="4" aria-label="Message to send yourself">Hi, I recently tested positive for an STI. You may want to get tested too. A clinic can tell you which tests you need.</textarea>` : '<p>No partners in that period.</p>';
+  },
+  summary() { summary = !summary; draw(); },
+  print() { window.print(); },
+  addOpt(i, b) { editOption(b.dataset.k, 0); },
+  rename(i, b) { editOption(b.dataset.k, i); },
+  delOpt(i, b) {
+    const k = b.dataset.k;
+    if (!confirm('Delete "' + nameOf(k, i) + '" everywhere?')) return;
+    S.lists[k] = S.lists[k].filter(x => x.id !== i);
+    S.people.forEach(p => p.cats = p.cats.filter(x => x !== i));
+    S.logs.forEach(l => { l.acts = l.acts.filter(x => x !== i); l.prot = l.prot.filter(x => x !== i); if (l.type === i) l.type = 0; });
+    if (filter === i) filter = 0;
+    commit();
+  },
+  async backup() {
+    await save();
+    const url = URL.createObjectURL(new Blob([localStorage.getItem(VAULT)], {type:'application/json'})), a = document.createElement('a');
+    a.href = url; a.download = 'backup-' + today() + '.json'; a.click(); setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+  async erase() { if (!confirm('Permanently erase everything on this device?')) return; await chain; localStorage.removeItem(VAULT); lock(); }
+};
+function editOption(k, i) {
+  const name = (prompt('Name', i ? nameOf(k, i) : '') || '').trim().slice(0, 40);
+  if (!name) return;
+  if (S.lists[k].some(x => x.id !== i && x.name.toLowerCase() === name.toLowerCase())) return alert('That already exists.');
+  if (i) S.lists[k].find(x => x.id === i).name = name; else S.lists[k].push({id:nid(), name});
+  commit();
+}
+
+/* ---------- Events ---------- */
+$('app').addEventListener('click', e => { const b = e.target.closest('[data-a]'); if (b) A[b.dataset.a](+b.dataset.i || 0, b); });
+$('app').addEventListener('keydown', e => { if (e.key === 'Enter' && e.target.id === 'pass') document.querySelector('[data-a=unlock]').click(); });
+$('app').addEventListener('input', e => { const f = e.target.dataset.f; if (form && f) form[f] = e.target.tagName === 'SELECT' ? +e.target.value : e.target.value; });
+$('app').addEventListener('change', async e => {
+  const t = e.target;
+  if (t.id === 'filter') { filter = +t.value; draw(); }
+  if (t.id === 'rankBy') { rankBy = t.value; draw(); }
+  if (t.id === 'ranks') { S.ranks = t.checked; commit(); }
+  if (t.id === 'keep') { S.keep = +t.value; save(); }
+  if (t.id === 'cycle') { S.cycle = t.value; commit(); }
+  if (t.id === 'unwanted') form.unwanted = t.checked;
+  if (t.dataset.med) { S.meds.find(m => m.id === +t.dataset.med).taken = t.checked ? today() : ''; save(); }
+  if (t.id === 'photo' && t.files[0]) {
+    if (!confirm('Confirm this photo is non-explicit, shows an adult, and that they agreed to you adding it.')) { t.value = ''; return; }
+    const f = form;
+    try {
+      const img = await createImageBitmap(t.files[0]), c = document.createElement('canvas'), r = Math.min(1, 256 / Math.max(img.width, img.height));
+      c.width = Math.max(1, Math.round(img.width * r)); c.height = Math.max(1, Math.round(img.height * r));
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
+      if (form === f && f) { f.photo = c.toDataURL('image/jpeg', .8); draw(); }
+    } catch { fail('That photo could not be read.'); }
+  }
+  if (t.id === 'restore' && t.files[0]) {
+    try {
+      const text = await t.files[0].text(), v = JSON.parse(text);
+      if (v.v !== 1 || !v.salt || !v.iv || !v.data) throw 0;
+      if (localStorage.getItem(VAULT) && !confirm('Replace the journal on this device?')) return;
+      localStorage.setItem(VAULT, text); lockView('Backup restored. Enter its passphrase.');
+    } catch { fail('That is not a valid backup.'); }
+  }
+});
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) hiddenAt = Date.now();
+  else if (S && Date.now() - hiddenAt > 60000) lock();
+});
+draw();
+</script>
+</body>
+</html>
